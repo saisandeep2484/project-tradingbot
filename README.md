@@ -36,16 +36,6 @@ python main.py
 python backtesting/backtest_engine.py
 ```
 
-## Environment variables
-
-| Variable | Description |
-|----------|-------------|
-| `KITE_API_KEY` | Kite Connect API key |
-| `KITE_API_SECRET` | Kite Connect API secret |
-| `KITE_REQUEST_TOKEN` | Session request token |
-| `KITE_EXCHANGES` | Comma-separated exchanges (default: `NSE,BSE`) |
-| `KITE_INTRADAY_TARGET_STOCK` | Target stock as `EXCHANGE:SYMBOL` (default: `NSE:ITI`) |
-
 ## Project structure
 
 ```
