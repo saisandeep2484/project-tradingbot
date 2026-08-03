@@ -1,0 +1,22 @@
+# Secrets
+.env
+config/config.py
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Runtime data
+data_dump/
+order_data/
+stock_data/
+strategy_data/
+backtesting/report_dump/
+
+# IDE
+.idea/
+.vscode/
+.DS_Store
