@@ -1,12 +1,18 @@
 # project-tradingbot
 
-A personal algorithmic trading project for Indian stock markets using the Zerodha Kite Connect API.
+A personal algorithmic trading system for Indian stock markets, built on the Zerodha Kite Connect API.
 
-> **Note:** This is a personal project. Proprietary trading strategies and production configuration are intentionally kept private and are not included in this repository.
+This repo showcases the core platform I use for live and backtested trading: brokerage integration, market data pipelines, technical indicators, strategy scaffolding, and a multi-timeframe backtesting engine.
 
-## What's in this repo
+> Proprietary strategies, tuned parameters, and production configuration are kept private. The same goes for operational logs—order logs, tick data, instrument dumps, and backtest outputs are part of my day-to-day workflow but are not committed here.
 
-Core infrastructure for algo trading: Kite Connect brokerage client, market data logging, technical indicators, a sample MACD strategy, and a multi-timeframe backtesting engine. Live strategy logic and tuned production parameters are withheld.
+## What's here
+
+- **Brokerage client** — Kite Connect session management, OHLC fetch, live streaming, order placement
+- **Data handlers** — Price and order logging infrastructure
+- **Indicators** — Extensible technical indicator framework (MACD included)
+- **Strategies** — Sample MACD strategy for backtesting (production strategies withheld)
+- **Backtesting** — Multi-timeframe engine with signal generation and trade reporting
 
 ## Setup
 
@@ -52,7 +58,3 @@ python backtesting/backtest_engine.py
 ├── backtesting/             # Backtesting engine
 └── examples/                # Usage examples
 ```
-
-## Disclaimer
-
-For educational and personal use only. Not financial advice. Trading involves risk of loss. Past backtest performance does not guarantee future results.
