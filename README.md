@@ -4,9 +4,9 @@ A personal algorithmic trading project for Indian stock markets using the Zerodh
 
 > **Note:** This is a personal project. Proprietary trading strategies and production configuration are intentionally kept private and are not included in this repository.
 
-## What's public
+## What's in this repo
 
-This repo includes the core infrastructure: brokerage client, market data logging, technical indicators, a sample MACD strategy for backtesting, and a multi-timeframe backtesting engine. Live strategy logic and tuned parameters used in production are withheld.
+Core infrastructure for algo trading: Kite Connect brokerage client, market data logging, technical indicators, a sample MACD strategy, and a multi-timeframe backtesting engine. Live strategy logic and tuned production parameters are withheld.
 
 ## Setup
 
@@ -39,8 +39,6 @@ python backtesting/backtest_engine.py
 | `KITE_REQUEST_TOKEN` | Session request token |
 | `KITE_EXCHANGES` | Comma-separated exchanges (default: `NSE,BSE`) |
 | `KITE_INTRADAY_TARGET_STOCK` | Target stock as `EXCHANGE:SYMBOL` (default: `NSE:ITI`) |
-
-Never commit `.env` or real credentials to git.
 
 ## Project structure
 
