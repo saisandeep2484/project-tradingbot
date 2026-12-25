@@ -134,7 +134,7 @@ def resample_data(df, timeframe_key):
         }).dropna()
     else:
         # Resample to custom minute intervals
-        df_resampled = df.resample(f'{config["resample_factor"]}T').agg({
+        df_resampled = df.resample(f'{config["resample_factor"]}min').agg({
             'open': 'first',
             'high': 'max',
             'low': 'min',
@@ -290,7 +290,7 @@ def _aggregate_to_1h(symbol, exchange):
     # Try 1m data first
     df_1m = _load_csv_file(os.path.join(STOCK_DATA_FOLDER, f"{exchange}_{symbol}_1m.csv"))
     if df_1m is not None and len(df_1m) >= 60:
-        df_1h = df_1m.resample('1H').agg({
+        df_1h = df_1m.resample('1h').agg({
             'open': 'first',
             'high': 'max',
             'low': 'min',
@@ -311,7 +311,7 @@ def _aggregate_to_3h(symbol, exchange):
     # Try 1m data first
     df_1m = _load_csv_file(os.path.join(STOCK_DATA_FOLDER, f"{exchange}_{symbol}_1m.csv"))
     if df_1m is not None and len(df_1m) >= 180:
-        df_3h = df_1m.resample('3H').agg({
+        df_3h = df_1m.resample('3h').agg({
             'open': 'first',
             'high': 'max',
             'low': 'min',
@@ -331,7 +331,7 @@ def _aggregate_to_1d(symbol, exchange):
     
     # Try 1m data first
     df_1m = _load_csv_file(os.path.join(STOCK_DATA_FOLDER, f"{exchange}_{symbol}_1m.csv"))
-    if df_1m is not None and len(df_1m) >= 1440:  # 24 hours * 60 minutes
+    if df_1m is not None and len(df_1m) >= 375:  # one NSE session, 9:15 to 15:30
         df_1d = df_1m.resample('1D').agg({
             'open': 'first',
             'high': 'max',

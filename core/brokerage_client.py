@@ -2,18 +2,42 @@ import datetime as dt
 import pandas as pd  # type: ignore
 import csv
 import logging
+import time
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
-from contextlib import contextmanager
 from pathlib import Path
+
+import requests  # type: ignore
 
 from data_handlers.order_logger import OrderLogger
 from kiteconnect import KiteConnect, KiteTicker  # type: ignore
-from config.settings import API_KEY, API_SECRET, REQUEST_TOKEN, validate_credentials
+from kiteconnect import exceptions as kite_exceptions  # type: ignore
+from config.settings import API_KEY, validate_credentials
+from core.session import load_access_token
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Kite returns a limited date range per historical request (Zerodha staff quote 30 days
+# for minute candles), so longer ranges are fetched in chunks of this many days.
+CHUNK_DAYS = {
+    "minute": 30, "3minute": 90, "5minute": 90, "10minute": 90,
+    "15minute": 180, "30minute": 180, "60minute": 365, "day": 2000,
+}
+HISTORICAL_MIN_INTERVAL_S = 0.35  # Kite allows 3 historical requests per second
+
+
+def date_chunks(first_day: dt.date, last_day: dt.date, interval: str) -> List[Tuple[datetime, datetime]]:
+    """Split first_day..last_day (inclusive) into request-sized (from, to) pairs."""
+    size = CHUNK_DAYS.get(interval, 30)
+    chunks = []
+    day = first_day
+    while day <= last_day:
+        last = min(day + dt.timedelta(days=size - 1), last_day)
+        chunks.append((datetime.combine(day, dt.time.min), datetime.combine(last, dt.time(23, 59, 59))))
+        day = last + dt.timedelta(days=1)
+    return chunks
 
 class BrokerageClient:
     """
@@ -47,6 +71,8 @@ class BrokerageClient:
         self.instrument_dfs: Dict[str, pd.DataFrame] = {}
         self.order_logger = OrderLogger(str(self.data_dir / "order_log.jsonl"))
         self._active_websockets: List[KiteTicker] = []
+        self._tick_files: Dict[Path, Tuple[Any, Any]] = {}
+        self._last_historical_request = 0.0
         
         self._initialize_session()
 
@@ -64,6 +90,10 @@ class BrokerageClient:
                 logger.warning("Error closing websocket: %s", e)
         
         self._active_websockets.clear()
+
+        for handle, _ in self._tick_files.values():
+            handle.close()
+        self._tick_files.clear()
         logger.info("Cleanup completed")
 
     def fetch_and_cache_instruments(self, exchange: str) -> bool:
@@ -101,6 +131,32 @@ class BrokerageClient:
             logger.error("Failed to fetch instruments for %s: %s", exchange, e)
             return False
 
+    def fetch_candles(self, instrument_token: int, interval: str, first_day: dt.date,
+                      last_day: dt.date, retries: int = 5) -> List[Dict[str, Any]]:
+        """
+        Fetch candles for any date range, in request-sized chunks.
+
+        Stays under Kite's 3 requests per second and retries rate-limit, server and
+        network errors. Raises if a chunk still fails, so a gap in the data is never silent.
+
+        Args:
+            instrument_token: Instrument token
+            interval: Candle interval, e.g. 'minute', '5minute', 'day'
+            first_day: First calendar day to fetch
+            last_day: Last calendar day to fetch (inclusive)
+            retries: Attempts per chunk
+
+        Returns:
+            List of candle dicts with date, open, high, low, close, volume
+        """
+        if not self.is_session_active():
+            raise ConnectionError("Active session required to fetch candles")
+
+        candles: List[Dict[str, Any]] = []
+        for start, end in date_chunks(first_day, last_day, interval):
+            candles.extend(self._historical_with_retry(instrument_token, start, end, interval, retries))
+        return candles
+
     def fetch_ohlc(self, symbol: str, exchange: str, interval: str, duration: int) -> pd.DataFrame:
         """
         Fetch OHLC data for the given symbol and interval.
@@ -134,7 +190,7 @@ class BrokerageClient:
             logger.info("Fetching OHLC data for %s:%s from %s to %s (%s interval)", 
                        exchange, symbol, from_date, to_date, interval)
             
-            raw_data = self.kitesession.historical_data(instrument_token, from_date, to_date, interval)
+            raw_data = self.fetch_candles(instrument_token, interval, from_date, to_date)
             
             if not raw_data:
                 logger.warning("No OHLC data returned for %s:%s", exchange, symbol)
@@ -184,107 +240,29 @@ class BrokerageClient:
             return -1
 
     def is_session_active(self) -> bool:
-        """Check if the current session is active."""
-        try:
-            if not self.kitesession or not self.kitesession.access_token:
-                return False
-            # Try a simple API call to verify session
-            self.kitesession.profile()
-            return True
-        except Exception:
-            return False
-
-    def place_intraday_bracket_order(self, tradingsymbol: str, exchange: str, transaction_type: str, 
-                                    quantity: int, price: float, squareoff: float, stoploss: float, 
-                                    trailing_stoploss: Optional[float] = None) -> Optional[str]:
         """
-        Places an intraday Bracket Order (BO) with target and stop loss.
+        Check that a session with an access token exists.
 
-        Args:
-            tradingsymbol: Trading symbol of the instrument
-            exchange: Exchange name
-            transaction_type: "BUY" or "SELL"
-            quantity: Quantity to buy/sell
-            price: Limit price for the entry order
-            squareoff: Target profit in points from entry price
-            stoploss: Stop loss in points from entry price
-            trailing_stoploss: Optional trailing stop loss in points
-
-        Returns:
-            Order ID if placed successfully, None otherwise
-            
-        Raises:
-            ConnectionError: If session is not active
-            ValueError: If invalid parameters provided
+        This makes no API call. The token is verified once at startup, lasts until 6 AM,
+        and an expired token raises a TokenException on the next request.
         """
-        if not self.is_session_active():
-            raise ConnectionError("Active session required to place bracket orders")
-            
-        # Validate inputs
-        if transaction_type.upper() not in ["BUY", "SELL"]:
-            raise ValueError(f"Invalid transaction type: {transaction_type}. Must be 'BUY' or 'SELL'")
-            
-        if quantity <= 0:
-            raise ValueError(f"Quantity must be positive, got: {quantity}")
-            
-        if price <= 0:
-            raise ValueError(f"Price must be positive, got: {price}")
-            
-        if squareoff <= 0:
-            raise ValueError(f"Squareoff must be positive, got: {squareoff}")
-            
-        if stoploss <= 0:
-            raise ValueError(f"Stoploss must be positive, got: {stoploss}")
-            
-        try:
-            logger.info("Placing bracket order: %s %d %s on %s at %.2f (SL: %.2f, Target: %.2f)", 
-                       transaction_type, quantity, tradingsymbol, exchange, price, stoploss, squareoff)
-            
-            order_id = self.kitesession.place_order(
-                tradingsymbol=tradingsymbol,
-                exchange=exchange,
-                transaction_type=getattr(self.kitesession, f"TRANSACTION_TYPE_{transaction_type.upper()}"),
-                quantity=quantity,
-                order_type=self.kitesession.ORDER_TYPE_LIMIT,
-                price=price,
-                product=self.kitesession.PRODUCT_MIS,
-                variety=self.kitesession.VARIETY_BO,
-                squareoff=squareoff,
-                stoploss=stoploss,
-                trailing_stoploss=trailing_stoploss if trailing_stoploss is not None else 0,
-                validity=self.kitesession.VALIDITY_DAY
-            )
-            
-            logger.info("Bracket Order placed successfully. Order ID: %s", order_id)
+        return bool(self.kitesession and self.kitesession.access_token)
 
-            # Log order details
-            self.order_logger.log_order({
-                "order_type": "intraday_bracket",
-                "order_id": order_id,
-                "tradingsymbol": tradingsymbol,
-                "exchange": exchange,
-                "transaction_type": transaction_type,
-                "quantity": quantity,
-                "price": price,
-                "squareoff": squareoff,
-                "stoploss": stoploss,
-                "trailing_stoploss": trailing_stoploss
-            })
-            return order_id
-            
-        except Exception as e:
-            logger.error("Failed to place bracket order for %s:%s - %s", exchange, tradingsymbol, e)
-            return None
-
-    def place_intraday_order(self, tradingsymbol: str, exchange: str, transaction_type: str, quantity: int) -> Optional[str]:
+    def place_intraday_order(self, tradingsymbol: str, exchange: str, transaction_type: str, quantity: int,
+                             market_protection: float = -1) -> Optional[str]:
         """
         Places a market intraday order (MIS product) on the specified exchange.
+
+        Kite rejects API market orders without market protection, and turns protected
+        market orders into limit orders at the protection price. Zerodha has disabled
+        bracket orders since March 2020, so stops and targets are separate orders.
 
         Args:
             tradingsymbol: Trading symbol of the instrument, e.g., "RELIANCE"
             exchange: Exchange name, e.g., "NSE"
             transaction_type: Either "BUY" or "SELL"
             quantity: Number of shares or lots to trade
+            market_protection: -1 for Kite's automatic protection, or a percentage above 0 and up to 100
 
         Returns:
             Order ID if placed successfully, None otherwise
@@ -303,19 +281,24 @@ class BrokerageClient:
         if quantity <= 0:
             raise ValueError(f"Quantity must be positive, got: {quantity}")
             
+        if market_protection != -1 and not 0 < market_protection <= 100:
+            raise ValueError(f"market_protection must be -1 or above 0 and up to 100, got: {market_protection}")
+
         try:
             logger.info("Placing intraday market order: %s %d %s on %s", 
                        transaction_type, quantity, tradingsymbol, exchange)
             
             # Place a market order with intraday margin product (MIS)
             order_id = self.kitesession.place_order(
+                variety=self.kitesession.VARIETY_REGULAR,
                 tradingsymbol=tradingsymbol,
                 exchange=exchange,
                 transaction_type=getattr(self.kitesession, f"TRANSACTION_TYPE_{transaction_type.upper()}"),
                 quantity=quantity,
                 order_type=self.kitesession.ORDER_TYPE_MARKET,
                 product=self.kitesession.PRODUCT_MIS,
-                validity=self.kitesession.VALIDITY_DAY
+                validity=self.kitesession.VALIDITY_DAY,
+                market_protection=market_protection
             )
             
             logger.info("Order placed successfully. Order ID: %s", order_id)
@@ -327,7 +310,8 @@ class BrokerageClient:
                 "tradingsymbol": tradingsymbol,
                 "exchange": exchange,
                 "transaction_type": transaction_type,
-                "quantity": quantity
+                "quantity": quantity,
+                "market_protection": market_protection
             })
             return order_id
             
@@ -363,39 +347,42 @@ class BrokerageClient:
         try:
             kws = KiteTicker(API_KEY, self.kitesession.access_token)
             self._active_websockets.append(kws)
-            
-            with self._managed_csv_file(file_path) as writer:
-                def on_ticks(ws, ticks):
-                    logger.debug("Received %d ticks", len(ticks))
-                    for tick in ticks:
-                        if self._validate_tick_data(tick):
-                            self._write_full_tick_to_csv(writer, tick)
-                            self._update_price_logger(tick, exchange, symbol, price_logger)
-                        else:
-                            logger.warning("Invalid tick data received: %s", tick)
 
-                def on_connect(ws, response):
-                    logger.info("WebSocket connected for %s:%s", exchange, symbol)
-                    ws.subscribe([instrument_token])
-                    ws.set_mode(ws.MODE_FULL, [instrument_token])
+            # The file stays open for as long as ticks arrive; cleanup() closes it.
+            handle, writer = self._open_tick_file(file_path)
 
-                def on_close(ws, code, reason):
-                    logger.info("WebSocket closed for %s:%s - Code: %s, Reason: %s", 
-                              exchange, symbol, code, reason)
-                    if kws in self._active_websockets:
-                        self._active_websockets.remove(kws)
+            def on_ticks(ws, ticks):
+                logger.debug("Received %d ticks", len(ticks))
+                for tick in ticks:
+                    if self._validate_tick_data(tick):
+                        self._write_full_tick_to_csv(writer, tick)
+                        self._update_price_logger(tick, exchange, symbol, price_logger)
+                    else:
+                        logger.warning("Invalid tick data received: %s", tick)
+                handle.flush()
 
-                def on_error(ws, code, reason):
-                    logger.error("WebSocket error for %s:%s - Code: %s, Reason: %s", 
-                               exchange, symbol, code, reason)
+            def on_connect(ws, response):
+                logger.info("WebSocket connected for %s:%s", exchange, symbol)
+                ws.subscribe([instrument_token])
+                ws.set_mode(ws.MODE_FULL, [instrument_token])
 
-                kws.on_ticks = on_ticks
-                kws.on_connect = on_connect
-                kws.on_close = on_close
-                kws.on_error = on_error
+            def on_close(ws, code, reason):
+                logger.info("WebSocket closed for %s:%s - Code: %s, Reason: %s", 
+                          exchange, symbol, code, reason)
+                if kws in self._active_websockets:
+                    self._active_websockets.remove(kws)
 
-                kws.connect(threaded=True)
-                return kws
+            def on_error(ws, code, reason):
+                logger.error("WebSocket error for %s:%s - Code: %s, Reason: %s", 
+                           exchange, symbol, code, reason)
+
+            kws.on_ticks = on_ticks
+            kws.on_connect = on_connect
+            kws.on_close = on_close
+            kws.on_error = on_error
+
+            kws.connect(threaded=True)
+            return kws
                 
         except Exception as e:
             logger.error("Failed to start live data stream for %s:%s - %s", exchange, symbol, e)
@@ -403,39 +390,49 @@ class BrokerageClient:
 
     # Private methods (alphabetically ordered)
     
+    def _historical_with_retry(self, instrument_token: int, start: datetime, end: datetime,
+                               interval: str, retries: int) -> List[Dict[str, Any]]:
+        """One throttled historical request, retried with backoff on rate-limit and network errors."""
+        for attempt in range(retries):
+            wait = HISTORICAL_MIN_INTERVAL_S - (time.monotonic() - self._last_historical_request)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_historical_request = time.monotonic()
+            try:
+                return self.kitesession.historical_data(instrument_token, start, end, interval)
+            except (kite_exceptions.NetworkException, requests.exceptions.RequestException) as e:
+                if attempt == retries - 1:
+                    raise
+                logger.warning("Historical request failed (%s), retrying in %ds", e, 2 ** attempt)
+                time.sleep(2 ** attempt)
+        return []
+
     def _initialize_session(self) -> None:
-        """Initialize KiteConnect session with proper error handling."""
+        """Attach the access token saved by `python -m core.session` and check it once."""
         try:
             self.kitesession = KiteConnect(api_key=API_KEY)
-            logger.info("Login URL: %s", self.kitesession.login_url())
-            
-            session = self.kitesession.generate_session(
-                request_token=REQUEST_TOKEN,
-                api_secret=API_SECRET
-            )
-            self.kitesession.set_access_token(session['access_token'])
-            logger.info("KiteConnect session created and access token set successfully.")
+            self.kitesession.set_access_token(load_access_token())
+            profile = self.kitesession.profile()
+            logger.info("KiteConnect session active for %s.", profile.get("user_id"))
             
         except Exception as e:
             logger.error("Failed to create KiteConnect session: %s", e)
-            raise ConnectionError(f"Failed to initialize brokerage session: {e}") from e
-    
-    @contextmanager
-    def _managed_csv_file(self, file_path: Path):
-        """Context manager for CSV file operations."""
-        file_handle = None
-        writer = None
-        try:
-            file_handle = open(file_path, mode='w', newline='', encoding='utf-8')
-            writer = csv.writer(file_handle)
+            raise ConnectionError(
+                f"Failed to initialize brokerage session: {e}. "
+                "Run `python -m core.session` to log in for today."
+            ) from e
+
+    def _open_tick_file(self, file_path: Path) -> Tuple[Any, Any]:
+        """Open (or reuse) the day's tick CSV in append mode, so a restart keeps earlier ticks."""
+        if file_path in self._tick_files:
+            return self._tick_files[file_path]
+        new_file = not file_path.exists() or file_path.stat().st_size == 0
+        handle = open(file_path, mode="a", newline="", encoding="utf-8")
+        writer = csv.writer(handle)
+        if new_file:
             writer.writerow(self.TICKER_CSV_HEADERS)
-            yield writer
-        except Exception as e:
-            logger.error("Error with CSV file %s: %s", file_path, e)
-            raise
-        finally:
-            if file_handle:
-                file_handle.close()
+        self._tick_files[file_path] = (handle, writer)
+        return handle, writer
 
     def _update_price_logger(self, tick: Dict[str, Any], exchange: str, symbol: str, price_logger) -> None:
         """Update price logger with tick data, aggregating by minute."""

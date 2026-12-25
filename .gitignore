@@ -1,5 +1,6 @@
 # Secrets
 .env
+.kite_session.json
 config/config.py
 
 # Python
