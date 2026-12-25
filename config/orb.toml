@@ -1,0 +1,55 @@
+# Backtest and strategy settings. Percentages are written as percent values (1.0 = 1%).
+
+[account]
+capital = 10000
+risk_per_trade_pct = 1.0
+max_leverage = 5.0          # NSE cash intraday allows at most 5x (20% margin); volatile stocks get less
+compound = true             # size trades from current equity instead of starting capital
+
+[universe]
+symbols = [
+  "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS",
+  "SBIN", "AXISBANK", "KOTAKBANK", "LT", "BHARTIARTL",
+]
+
+[strategy]
+# Opening Range Breakout with VWAP and relative-volume filters.
+opening_range_minutes = 15      # range = high/low of 9:15 to 9:30
+min_range_pct = 0.4             # skip the stock for the day if the range is narrower
+max_range_pct = 1.0             # or wider than this
+rel_volume_min = 1.5            # breakout candle volume vs the same minute's average on previous days
+rel_volume_lookback_days = 10
+require_vwap = true             # longs only above VWAP, shorts only below
+allow_short = true
+min_stop_pct = 0.2              # skip signals whose stop (range midpoint) is closer than this
+max_stop_pct = 0.6              # or further than this
+reward_risk = 2.0               # target = entry + 2 x stop distance
+time_exit_minutes = 20          # close at market if neither stop nor target is hit
+last_entry_time = "11:00"       # no new signals after this time
+square_off_time = "15:15"       # close anything still open
+
+[limits]
+max_trades_per_day = 3
+daily_loss_limit_pct = 2.0      # no new trades once the day's realised loss reaches this
+
+[execution]
+entry_offset_ticks = 1          # entry is a limit order this many ticks beyond the signal close
+slippage_ticks = 1              # applied to stop, time and square-off exits (market-type fills)
+default_tick_size = 0.05        # used when the instrument file has no tick size
+
+[costs]
+# Zerodha equity intraday, December 2026.
+brokerage_pct = 0.03            # per executed order
+brokerage_cap = 20.0            # rupees per executed order
+stt_sell_pct = 0.025
+exchange_pct = 0.00307          # NSE transaction charge, each side
+sebi_per_crore = 10.0
+stamp_buy_pct = 0.003
+gst_pct = 18.0                  # on brokerage + exchange + SEBI charges
+
+[fixed_costs]
+kite_connect_monthly = 500.0
+server_monthly = 560.0          # static-IP VPS; not needed for backtesting, only for live orders
+
+[tax]
+rate_pct = 31.2                 # slab rate + 4% cess on net speculative business income
